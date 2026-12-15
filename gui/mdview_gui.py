@@ -12,6 +12,7 @@ import json
 import mimetypes
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -166,6 +167,7 @@ Powered by a native **Rust parser** and **GTK3 / WebKit2 4.1**, sharing a single
 | Shortcut | Action |
 | :--- | :--- |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Open a local `.md` file |
+| <kbd>Ctrl</kbd>+<kbd>E</kbd> | Edit current file in configured external editor |
 | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Toggle sidebar (Outline / Folder / Brain) |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Find in document |
 | <kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | Adjust / reset zoom level |
@@ -195,6 +197,7 @@ class SourcePeekDialog(Gtk.Dialog):
 
         self.add_button("Copy Path", 101)
         self.add_button("Open Folder", 102)
+        self.add_button("Edit", 104)
         self.add_button("Open Default App", 103)
         self.add_button("Close", Gtk.ResponseType.CLOSE)
 
@@ -280,6 +283,8 @@ class SourcePeekDialog(Gtk.Dialog):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
+            elif resp == 104:
+                launch_external_editor(Path(file_path), line_start)
             elif resp == 103:
                 subprocess.Popen(
                     ["xdg-open", file_path],
@@ -290,6 +295,214 @@ class SourcePeekDialog(Gtk.Dialog):
                 dlg.destroy()
 
         self.connect("response", on_response)
+
+
+KNOWN_GUI_EDITORS: list[tuple[str, str]] = [
+    ("gvim", "GVim (vim-gtk3)"),
+    ("code", "VS Code"),
+    ("codium", "VSCodium"),
+    ("cursor", "Cursor"),
+    ("zed", "Zed"),
+    ("zeditor", "Zed"),
+    ("subl", "Sublime Text"),
+    ("geany", "Geany"),
+    ("kate", "Kate"),
+    ("emacsclient", "Emacs"),
+    ("gnome-text-editor", "GNOME Text Editor"),
+    ("gedit", "gedit"),
+]
+
+
+def detect_installed_editors() -> list[tuple[str, str]]:
+    """Return installed GUI editors as [(command, label), ...]."""
+    found: list[tuple[str, str]] = []
+    seen_labels: set[str] = set()
+    for cmd, label in KNOWN_GUI_EDITORS:
+        if label in seen_labels:
+            continue
+        if shutil.which(cmd):
+            found.append((cmd, label))
+            seen_labels.add(label)
+    return found
+
+
+def active_editor_value(cfg: dict | None = None) -> str:
+    val = os.environ.get("MDVIEW_EDITOR") or (cfg or {}).get("editor") or ""
+    return str(val).strip()
+
+
+def active_editor_label(cfg: dict | None = None) -> str:
+    val = active_editor_value(cfg)
+    if not val or val == "auto":
+        return "system default"
+    return val
+
+
+def build_editor_command(
+    file_path: Path,
+    line_start: int | None = None,
+    cfg: dict | None = None,
+) -> list[str]:
+    """Build external editor command from MDVIEW_EDITOR / config.json, defaulting to xdg-open."""
+    target = str(file_path.expanduser().resolve())
+    custom = active_editor_value(cfg)
+    if not custom or custom == "auto":
+        return ["xdg-open", target]
+
+    if "{file}" in custom or "{line}" in custom:
+        rendered = custom.replace("{file}", target).replace("{line}", str(line_start or 1))
+        parts = shlex.split(rendered)
+        if parts:
+            parts[0] = shutil.which(parts[0]) or parts[0]
+            return parts
+
+    parts = shlex.split(custom)
+    if not parts:
+        return ["xdg-open", target]
+
+    exe = shutil.which(parts[0]) or parts[0]
+    rest = parts[1:]
+    name = Path(parts[0]).name.lower()
+
+    if name in ("gvim", "vim.gtk3"):
+        cmd = [exe, *rest]
+        if not any(a.startswith("--remote") for a in rest):
+            cmd.append("--remote-tab-silent")
+        if line_start:
+            cmd.append(f"+{line_start}|normal! zz")
+        cmd.append(target)
+        return cmd
+
+    if name in ("code", "code-insiders", "codium", "cursor"):
+        if line_start:
+            return [exe, *rest, "--goto", f"{target}:{line_start}"]
+        return [exe, *rest, target]
+
+    if name in ("zed", "zeditor", "subl", "sublime_text"):
+        if line_start:
+            return [exe, *rest, f"{target}:{line_start}"]
+        return [exe, *rest, target]
+
+    if name in ("geany", "kate"):
+        if line_start:
+            return [exe, *rest, "--line", str(line_start), target]
+        return [exe, *rest, target]
+
+    if name in ("emacs", "emacsclient"):
+        if line_start:
+            return [exe, *rest, f"+{line_start}", target]
+        return [exe, *rest, target]
+
+    return [exe, *rest, target]
+
+
+def launch_external_editor(
+    file_path: Path,
+    line_start: int | None = None,
+    cfg: dict | None = None,
+) -> None:
+    effective_cfg = load_config()
+    if cfg and "editor" in cfg:
+        effective_cfg["editor"] = cfg["editor"]
+    cmd = build_editor_command(file_path, line_start=line_start, cfg=effective_cfg)
+    subprocess.Popen(
+        cmd,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def build_editor_split_button(
+    cfg: dict,
+    on_edit,
+    on_editor_changed=None,
+    icon_only: bool = False,
+) -> tuple[Gtk.Box, Gtk.Button, Gtk.MenuButton]:
+    """Create a linked [Edit | v] button with a popover to pick & persist the external editor."""
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+    box.get_style_context().add_class("linked")
+
+    if icon_only:
+        btn_edit = Gtk.Button.new_from_icon_name("document-edit-symbolic", Gtk.IconSize.BUTTON)
+    else:
+        btn_edit = Gtk.Button(label="Edit")
+
+    def refresh_tooltip() -> None:
+        btn_edit.set_tooltip_text(f"Edit in {active_editor_label(cfg)} (Ctrl+E)")
+
+    refresh_tooltip()
+    btn_edit.connect("clicked", lambda *_: on_edit())
+    box.pack_start(btn_edit, False, False, 0)
+
+    btn_menu = Gtk.MenuButton()
+    btn_menu.set_image(Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU))
+    btn_menu.set_tooltip_text("Choose external editor")
+
+    popover = Gtk.Popover.new(btn_menu)
+    pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    pop_box.set_margin_top(8)
+    pop_box.set_margin_bottom(8)
+    pop_box.set_margin_start(8)
+    pop_box.set_margin_end(8)
+    popover.add(pop_box)
+
+    def select_editor(value: str) -> None:
+        latest = load_config()
+        if not value or value == "auto":
+            latest.pop("editor", None)
+            cfg.pop("editor", None)
+        else:
+            latest["editor"] = value
+            cfg["editor"] = value
+        save_config(latest)
+        refresh_tooltip()
+        if on_editor_changed:
+            on_editor_changed()
+        popover.popdown()
+
+    def populate_popover(*_args) -> None:
+        for child in pop_box.get_children():
+            pop_box.remove(child)
+        current = active_editor_value(load_config())
+
+        hdr = Gtk.Label()
+        hdr.set_xalign(0)
+        hdr.set_markup("<b>External Editor</b>")
+        pop_box.pack_start(hdr, False, False, 2)
+
+        options: list[tuple[str, str]] = [("auto", "System Default (xdg-open)")]
+        options.extend(detect_installed_editors())
+
+        for cmd_val, label in options:
+            is_active = (cmd_val == "auto" and not current) or (cmd_val == current)
+            prefix = "✓ " if is_active else "   "
+            item = Gtk.ModelButton()
+            item.set_property("text", f"{prefix}{label}")
+            item.connect("clicked", lambda _b, v=cmd_val: select_editor(v))
+            pop_box.pack_start(item, False, False, 0)
+
+        pop_box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+
+        custom_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("Custom command (e.g. code, gvim)")
+        entry.set_width_chars(24)
+        if current and current != "auto":
+            entry.set_text(current)
+        entry.connect("activate", lambda e: select_editor(e.get_text().strip()))
+        btn_apply = Gtk.Button(label="Set")
+        btn_apply.connect("clicked", lambda _b: select_editor(entry.get_text().strip()))
+        custom_row.pack_start(entry, True, True, 0)
+        custom_row.pack_start(btn_apply, False, False, 0)
+        pop_box.pack_start(custom_row, False, False, 0)
+
+        pop_box.show_all()
+
+    btn_menu.set_popover(popover)
+    btn_menu.connect("clicked", populate_popover)
+    box.pack_start(btn_menu, False, False, 0)
+    return box, btn_edit, btn_menu
 
 
 def parse_source_target(
@@ -443,10 +656,12 @@ class SourcePeekWindow(Gtk.ApplicationWindow):
         self.btn_search = btn_search
         hb.pack_end(btn_search)
 
-        btn_edit = Gtk.Button(label="Edit")
-        btn_edit.set_tooltip_text("Open in Text Editor")
-        btn_edit.connect("clicked", self._on_edit)
-        hb.pack_end(btn_edit)
+        edit_box, self.btn_edit, _edit_menu = build_editor_split_button(
+            self.cfg,
+            on_edit=lambda: self._on_edit(None),
+            icon_only=False,
+        )
+        hb.pack_end(edit_box)
 
         if self.file_path.suffix.lower() in (".md", ".markdown", ".mdx"):
             btn_md = Gtk.Button(label="Render MD")
@@ -584,6 +799,9 @@ class SourcePeekWindow(Gtk.ApplicationWindow):
         if ctrl and kv == Gdk.KEY_f:
             self.btn_search.set_active(True)
             self.search_entry.grab_focus()
+            return True
+        if ctrl and kv == Gdk.KEY_e:
+            self._on_edit(None)
             return True
         if kv == Gdk.KEY_F3:
             if shift:
@@ -805,12 +1023,7 @@ class SourcePeekWindow(Gtk.ApplicationWindow):
         )
 
     def _on_edit(self, _btn) -> None:
-        cmd = (
-            ["gnome-text-editor", str(self.file_path)]
-            if shutil.which("gnome-text-editor")
-            else ["xdg-open", str(self.file_path)]
-        )
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        launch_external_editor(self.file_path, self.line_start, self.cfg)
 
     def _on_render_md(self, _btn) -> None:
         subprocess.Popen(
@@ -937,6 +1150,14 @@ class MdViewWindow(Gtk.ApplicationWindow):
         btn_print.set_tooltip_text("Print / Export PDF (Ctrl+P)")
         btn_print.connect("clicked", lambda *_: self.print_document())
         hb.pack_end(btn_print)
+
+        edit_box, self.btn_edit, _edit_menu = build_editor_split_button(
+            self.cfg,
+            on_edit=self.edit_current,
+            icon_only=True,
+        )
+        self.btn_edit.set_sensitive(False)
+        hb.pack_end(edit_box)
 
         btn_reload = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
         btn_reload.set_tooltip_text("Reload (Ctrl+R)")
@@ -1136,6 +1357,9 @@ class MdViewWindow(Gtk.ApplicationWindow):
         if ctrl and key.lower() == "o":
             self.show_open_dialog()
             return True
+        if ctrl and key.lower() == "e":
+            self.edit_current()
+            return True
         if ctrl and key.lower() == "b":
             self.btn_sidebar.set_active(not self.btn_sidebar.get_active())
             return True
@@ -1234,6 +1458,7 @@ class MdViewWindow(Gtk.ApplicationWindow):
             self._update_nav_buttons()
 
         self.current_file = abs_path
+        self.btn_edit.set_sensitive(True)
         self.pending_anchor = anchor
         self._watch_file(abs_path)
         self._populate_sibling_files(abs_path)
@@ -1272,6 +1497,7 @@ class MdViewWindow(Gtk.ApplicationWindow):
 
     def render_markdown_string(self, md_text: str, title: str = "mdview") -> None:
         self.current_file = None
+        self.btn_edit.set_sensitive(False)
         self._stop_watch()
         try:
             payload = self._invoke_rust_render(None, md_text)
@@ -1702,6 +1928,10 @@ class MdViewWindow(Gtk.ApplicationWindow):
             if fn:
                 self.open_file(Path(fn))
         dlg.destroy()
+
+    def edit_current(self) -> None:
+        if self.current_file and self.current_file.is_file():
+            launch_external_editor(self.current_file, None, self.cfg)
 
     def print_document(self) -> None:
         op = WebKit2.PrintOperation.new(self.webview)
