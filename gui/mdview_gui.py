@@ -1718,6 +1718,7 @@ class MdViewApp(Gtk.Application):
         self.web_ctx: WebKit2.WebContext | None = None
 
     def do_activate(self) -> None:
+        Gtk.Window.set_default_icon_name("org.mdview.App")
         if self.cli_args.peek:
             win = SourcePeekWindow(
                 self,
@@ -1746,6 +1747,8 @@ class MdViewApp(Gtk.Application):
 
 def main() -> int:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    GLib.set_prgname("org.mdview.App")
+    GLib.set_application_name("mdview")
     parser = argparse.ArgumentParser(description="mdview-gui — GTK3/WebKit2 Markdown & Source Viewer")
     parser.add_argument("file", nargs="?", help="Markdown file to open")
     parser.add_argument("--peek", metavar="PATH_OR_URI", help="Open source/text file in syntax-highlighted peek window (supports file://...#L10-L20)")

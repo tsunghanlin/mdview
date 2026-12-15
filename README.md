@@ -25,6 +25,14 @@ sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-gtksource-4
 ### Build from source
 
 ```bash
+./install.sh
+```
+
+`install.sh` builds the release binary, symlinks `mdview` and `mdview-gui` into `~/.local/bin/`, installs the desktop icon (`org.mdview.App.svg`) and launcher (`org.mdview.App.desktop`), and registers `mdview` as the default `text/markdown` handler.
+
+Or manually:
+
+```bash
 cargo build --release
 mkdir -p ~/.local/bin
 ln -sf "$(pwd)/target/release/mdview" ~/.local/bin/mdview
@@ -76,10 +84,15 @@ mdview --html doc.md > doc.html
 
 - `src/`: Rust core (`parser.rs`, `model.rs`, `highlight.rs`, `mermaid_ascii.rs`, `html.rs`, `ansi.rs`, `tui.rs`, `brain.rs`, `main.rs`)
 - `gui/mdview_gui.py`: GTK3 + WebKit2 4.1 Markdown viewer and GtkSourceView 4 standalone `--peek` source viewer
-- `assets/`: Application SVG icon and offline vendored JS/CSS/fonts (`mermaid@11.4.1`, `katex@0.16.21`)
+- `assets/`: Application SVG icon, Freedesktop `.desktop` entry (`org.mdview.App.desktop`), and offline vendored JS/CSS/fonts (`mermaid@11.4.1`, `katex@0.16.21`)
+- `install.sh`: Build & user-space installer (CLI/GUI symlinks, hicolor icon, desktop launcher, MIME association)
 - `tests/`: Integration tests and Markdown fixture
 
 ## Third-Party Assets
 
 - [Mermaid](https://mermaid.js.org/) (`assets/vendor/mermaid.min.js`) — MIT License
 - [KaTeX](https://katex.org/) (`assets/vendor/katex/`) — MIT License
+
+## Credits
+
+Designed and implemented with Google Antigravity powered by **Gemini 4 Neon**.

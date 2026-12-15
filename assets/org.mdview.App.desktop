@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=mdview
+GenericName=Markdown & Source Viewer
+Comment=Fast native Linux Markdown and syntax-highlighted source viewer
+Exec=mdview-gui %f
+Icon=org.mdview.App
+Terminal=false
+Categories=Development;
+MimeType=text/markdown;text/x-markdown;
+StartupNotify=true
+StartupWMClass=org.mdview.App
