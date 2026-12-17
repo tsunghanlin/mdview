@@ -1033,6 +1033,40 @@ class SourcePeekWindow(Gtk.ApplicationWindow):
         )
 
 
+_SIDEBAR_CSS_INSTALLED = False
+
+
+def install_sidebar_css() -> None:
+    global _SIDEBAR_CSS_INSTALLED
+    if _SIDEBAR_CSS_INSTALLED:
+        return
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_data(
+        b"""
+        stackswitcher.mdview-sidebar-switcher button.text-button {
+            min-width: 0;
+            padding-left: 8px;
+            padding-right: 8px;
+        }
+        entry.mdview-sidebar-filter {
+            min-width: 0;
+        }
+        button.mdview-sidebar-icon-btn {
+            min-width: 0;
+            padding-left: 4px;
+            padding-right: 4px;
+        }
+        """
+    )
+    Gtk.StyleContext.add_provider_for_screen(
+        screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+    _SIDEBAR_CSS_INSTALLED = True
+
+
 class MdViewWindow(Gtk.ApplicationWindow):
     def __init__(
         self,
@@ -1226,6 +1260,7 @@ class MdViewWindow(Gtk.ApplicationWindow):
         root_vbox.pack_start(self.search_bar, False, False, 0)
 
         # Main Paned: Sidebar | WebView
+        install_sidebar_css()
         self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         root_vbox.pack_start(self.paned, True, True, 0)
 
@@ -1236,61 +1271,71 @@ class MdViewWindow(Gtk.ApplicationWindow):
         self.sidebar_revealer.set_reveal_child(bool(self.cfg.get("sidebar_visible", True)))
 
         sb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        sb_box.set_size_request(250, -1)
 
         self.sidebar_stack = Gtk.Stack()
+        self.sidebar_stack.set_hhomogeneous(False)
         self.sidebar_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.sidebar_stack.set_transition_duration(100)
 
-        switcher = Gtk.StackSwitcher()
-        switcher.set_stack(self.sidebar_stack)
-        switcher.set_halign(Gtk.Align.CENTER)
-        switcher.set_margin_top(6)
-        switcher.set_margin_bottom(4)
-        sb_box.pack_start(switcher, False, False, 0)
+        self.switcher_scroll = Gtk.ScrolledWindow()
+        self.switcher_scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        self.switcher_scroll.set_propagate_natural_height(True)
+        self.switcher_scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        self.switcher_scroll.add_events(
+            Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK
+        )
+        self.switcher_scroll.connect("scroll-event", self._on_switcher_scroll)
+
+        self.sidebar_switcher = Gtk.StackSwitcher()
+        self.sidebar_switcher.get_style_context().add_class("mdview-sidebar-switcher")
+        self.sidebar_switcher.set_stack(self.sidebar_stack)
+        self.sidebar_switcher.set_homogeneous(False)
+        self.sidebar_switcher.set_halign(Gtk.Align.CENTER)
+        self.sidebar_switcher.set_margin_top(6)
+        self.sidebar_switcher.set_margin_bottom(4)
+        self.switcher_scroll.add(self.sidebar_switcher)
+        self.sidebar_stack.connect("notify::visible-child", self._on_sidebar_tab_changed)
+        sb_box.pack_start(self.switcher_scroll, False, False, 0)
         sb_box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
 
         # Tab 1: Outline (TOC)
-        toc_scroll = Gtk.ScrolledWindow()
-        toc_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         self.toc_list = Gtk.ListBox()
         self.toc_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.toc_list.connect("row-activated", self._on_toc_activated)
-        toc_scroll.add(self.toc_list)
-        self.sidebar_stack.add_titled(toc_scroll, "toc", "Outline")
+        self.toc_scroll = self._make_sidebar_scroll(self.toc_list)
+        self.sidebar_stack.add_titled(self.toc_scroll, "toc", "Outline")
 
         # Tab 2: Sibling Files
-        files_scroll = Gtk.ScrolledWindow()
-        files_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         self.files_list = Gtk.ListBox()
         self.files_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.files_list.connect("row-activated", self._on_file_row_activated)
-        files_scroll.add(self.files_list)
-        self.sidebar_stack.add_titled(files_scroll, "files", "Files")
+        self.files_scroll = self._make_sidebar_scroll(self.files_list)
+        self.sidebar_stack.add_titled(self.files_scroll, "files", "Files")
 
         # Tab 3: Antigravity Brain
         brain_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         brain_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        brain_hdr.set_margin_start(6)
-        brain_hdr.set_margin_end(6)
+        brain_hdr.set_margin_start(4)
+        brain_hdr.set_margin_end(4)
         brain_hdr.set_margin_top(4)
         self.brain_filter = Gtk.SearchEntry()
+        self.brain_filter.get_style_context().add_class("mdview-sidebar-filter")
+        self.brain_filter.set_width_chars(1)
         self.brain_filter.set_placeholder_text("Filter brain artifacts...")
         self.brain_filter.connect("search-changed", lambda *_: self._populate_brain_list())
         btn_bref = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        btn_bref.get_style_context().add_class("mdview-sidebar-icon-btn")
         btn_bref.set_tooltip_text("Refresh Brain List")
         btn_bref.connect("clicked", lambda *_: self.refresh_brain_list())
         brain_hdr.pack_start(self.brain_filter, True, True, 0)
         brain_hdr.pack_start(btn_bref, False, False, 0)
         brain_vbox.pack_start(brain_hdr, False, False, 0)
 
-        brain_scroll = Gtk.ScrolledWindow()
-        brain_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         self.brain_list = Gtk.ListBox()
         self.brain_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.brain_list.connect("row-activated", self._on_brain_row_activated)
-        brain_scroll.add(self.brain_list)
-        brain_vbox.pack_start(brain_scroll, True, True, 0)
+        self.brain_scroll = self._make_sidebar_scroll(self.brain_list)
+        brain_vbox.pack_start(self.brain_scroll, True, True, 0)
         self.sidebar_stack.add_titled(brain_vbox, "brain", "Brain")
 
         sb_box.pack_start(self.sidebar_stack, True, True, 0)
@@ -1316,7 +1361,7 @@ class MdViewWindow(Gtk.ApplicationWindow):
         fc.connect("counted-matches", self._on_find_counted)
         fc.connect("failed-to-find-text", self._on_find_failed)
 
-        self.paned.pack1(self.sidebar_revealer, resize=False, shrink=True)
+        self.paned.pack1(self.sidebar_revealer, resize=False, shrink=False)
         self.paned.pack2(self.webview, resize=True, shrink=False)
         self.paned.set_position(int(self.cfg.get("sidebar_width", 270)))
         self.set_zoom(float(self.cfg.get("zoom", 1.0)))
@@ -1337,13 +1382,81 @@ class MdViewWindow(Gtk.ApplicationWindow):
         root_vbox.pack_end(self.status_bar, False, False, 0)
         root_vbox.pack_end(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
 
+    def _make_sidebar_scroll(self, listbox: Gtk.ListBox) -> Gtk.ScrolledWindow:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_width(False)
+        scroll.set_overlay_scrolling(False)
+        scroll.add(listbox)
+        viewport = scroll.get_child()
+        if isinstance(viewport, Gtk.Viewport):
+            # Keep vertical focus scrolling while preventing row focus/clicks from snapping hadjustment to 0.
+            viewport.set_focus_hadjustment(Gtk.Adjustment())
+        listbox.connect("key-press-event", self._on_sidebar_list_key_press, scroll)
+        return scroll
+
+    def _on_sidebar_list_key_press(
+        self, _widget, event: Gdk.EventKey, scroll: Gtk.ScrolledWindow
+    ) -> bool:
+        mods = event.state & (
+            Gdk.ModifierType.CONTROL_MASK
+            | Gdk.ModifierType.MOD1_MASK
+            | Gdk.ModifierType.SUPER_MASK
+            | Gdk.ModifierType.META_MASK
+            | Gdk.ModifierType.SHIFT_MASK
+        )
+        if mods or event.keyval not in (Gdk.KEY_Left, Gdk.KEY_Right):
+            return False
+        hadj = scroll.get_hadjustment()
+        if hadj is None or hadj.get_upper() <= hadj.get_page_size():
+            return False
+        step = -40.0 if event.keyval == Gdk.KEY_Left else 40.0
+        max_val = max(hadj.get_lower(), hadj.get_upper() - hadj.get_page_size())
+        hadj.set_value(max(hadj.get_lower(), min(max_val, hadj.get_value() + step)))
+        return True
+
+    def _on_switcher_scroll(self, sw: Gtk.ScrolledWindow, event: Gdk.EventScroll) -> bool:
+        hadj = sw.get_hadjustment()
+        if hadj is None or hadj.get_upper() <= hadj.get_page_size():
+            return False
+        delta = 0.0
+        if event.direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.LEFT):
+            delta = -36.0
+        elif event.direction in (Gdk.ScrollDirection.DOWN, Gdk.ScrollDirection.RIGHT):
+            delta = 36.0
+        elif event.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, dx, dy = event.get_scroll_deltas()
+            if ok:
+                delta = (dx if abs(dx) > abs(dy) else dy) * 36.0
+        if delta != 0.0:
+            max_val = max(hadj.get_lower(), hadj.get_upper() - hadj.get_page_size())
+            hadj.set_value(max(hadj.get_lower(), min(max_val, hadj.get_value() + delta)))
+            return True
+        return False
+
+    def _on_sidebar_tab_changed(self, *_args) -> None:
+        hadj = self.switcher_scroll.get_hadjustment()
+        if hadj is None or hadj.get_upper() <= hadj.get_page_size():
+            return
+        sw_alloc = self.sidebar_switcher.get_allocation()
+        for btn in self.sidebar_switcher.get_children():
+            if isinstance(btn, Gtk.ToggleButton) and btn.get_active():
+                alloc = btn.get_allocation()
+                x0 = alloc.x - sw_alloc.x
+                x1 = x0 + alloc.width
+                if x0 < hadj.get_value():
+                    hadj.set_value(x0)
+                elif x1 > hadj.get_value() + hadj.get_page_size():
+                    hadj.set_value(x1 - hadj.get_page_size())
+                break
+
     def _setup_shortcuts(self) -> None:
         self.connect("key-press-event", self._on_key_press)
         self.connect("delete-event", self._on_delete_event)
 
     def _on_delete_event(self, *_args) -> bool:
         pos = self.paned.get_position()
-        if pos >= 160:
+        if self.btn_sidebar.get_active() and pos >= 80:
             self.cfg["sidebar_width"] = pos
             save_config(self.cfg)
         self._stop_watch()
@@ -1548,9 +1661,9 @@ class MdViewWindow(Gtk.ApplicationWindow):
             lvl = int(entry.get("level", 1))
             row = Gtk.ListBoxRow()
             row.toc_id = entry["id"]
+            row.set_tooltip_text(entry["title"])
             lbl = Gtk.Label(label=entry["title"])
             lbl.set_xalign(0)
-            lbl.set_ellipsize(Pango.EllipsizeMode.END)
             lbl.set_margin_start(8 + max(0, lvl - 1) * 14)
             lbl.set_margin_end(8)
             lbl.set_margin_top(4)
@@ -1584,9 +1697,9 @@ class MdViewWindow(Gtk.ApplicationWindow):
         for rel_label, fpath in md_files[:200]:
             row = Gtk.ListBoxRow()
             row.file_path = fpath
+            row.set_tooltip_text(rel_label)
             lbl = Gtk.Label(label=rel_label)
             lbl.set_xalign(0)
-            lbl.set_ellipsize(Pango.EllipsizeMode.END)
             lbl.set_margin_start(10)
             lbl.set_margin_end(8)
             lbl.set_margin_top(4)
@@ -1624,6 +1737,7 @@ class MdViewWindow(Gtk.ApplicationWindow):
                 continue
             row = Gtk.ListBoxRow()
             row.file_path = Path(item["path"])
+            row.set_tooltip_text(f"{title}\n{fname}" if fname and fname != title else title)
             vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             vbox.set_margin_start(8)
             vbox.set_margin_end(8)
@@ -1632,14 +1746,12 @@ class MdViewWindow(Gtk.ApplicationWindow):
 
             lbl_title = Gtk.Label()
             lbl_title.set_xalign(0)
-            lbl_title.set_ellipsize(Pango.EllipsizeMode.END)
             lbl_title.set_markup(f"<b>{html_lib.escape(title)}</b>")
 
             tag = "scratch" if item.get("is_scratch") else "artifact"
             age = format_relative_age(item.get("modified_epoch", 0))
             lbl_meta = Gtk.Label()
             lbl_meta.set_xalign(0)
-            lbl_meta.set_ellipsize(Pango.EllipsizeMode.END)
             lbl_meta.set_markup(
                 f"<small><span alpha='70%'>{tag} · {age} · {html_lib.escape(fname)}</span></small>"
             )
